@@ -142,7 +142,7 @@ pub(super) unsafe extern "C" fn dictation_key_callback(
         event_type,
         EVENT_TAP_DISABLED_BY_TIMEOUT | EVENT_TAP_DISABLED_BY_USER_INPUT
     ) {
-        reenable_disabled_taps(context, event_type, TapKind::DictationKey.as_str());
+        reenable_disabled_tap(context, event_type, TapKind::DictationKey);
         // Events were missed while it was off: a press this tap took may never
         // see its release.
         context

@@ -252,16 +252,19 @@ modifier, HID) and logs each repair to `process.log`.
 
 ```ts
 disable event (timeout | user input)
-  -> re-enable every tap                    // "macOS disabled the event tap; re-enabled it"
+  -> retry the affected tap and log its kind, reason, and enabled state
   -> recover.tap-interruption
 every 5 s on the tap thread
   ├── tap disabled without notice -> re-enable  // "event tap was disabled without notice"
   ├── tap invalidated or re-enable fails -> recreate  // "recreated event tap"
-  └── creation fails -> retry next check    // "could not recreate event tap", logged once
+  └── creation fails or replacement disabled -> retry after 10, 20, 40, then 60 s
   -> key or modifier gap -> recover.tap-interruption
 tap thread holds a user-initiated activity  // App Nap cannot throttle it; idle sleep allowed
 ```
-Source: `TapSet::check`, `reenable_disabled_taps`, and `AppNapOptOut` in
+Replaced ports are explicitly invalidated. On macOS 27.2 a standalone probe
+confirmed that this removed each registration across three consecutive replacements.
+
+Source: `TapSet::check`, `reenable_disabled_tap`, and `AppNapOptOut` in
 [suppression.rs](../../src/suppression.rs). No check: it needs macOS to disable
 a real tap. Proof limit: reported field failure (#612), not reproduced.
 

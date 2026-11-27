@@ -37,7 +37,10 @@ impl AttachedTap {
         }
         let source = unsafe { CFMachPortCreateRunLoopSource(ptr::null(), tap, 0) };
         if source.is_null() {
-            unsafe { CFRelease(tap.cast_const()) };
+            unsafe {
+                CFMachPortInvalidate(tap);
+                CFRelease(tap.cast_const());
+            }
             return Err("could not create input run-loop sources");
         }
         slot.store(tap, Ordering::Release);
@@ -58,6 +61,7 @@ impl Drop for AttachedTap {
         unsafe {
             CGEventTapEnable(self.tap, false);
             CFRunLoopRemoveSource(self.run_loop, self.source, kCFRunLoopCommonModes);
+            CFMachPortInvalidate(self.tap);
             CFRelease(self.source.cast_const());
             CFRelease(self.tap.cast_const());
         }
@@ -215,6 +219,8 @@ pub(super) fn run_event_tap(
             kind,
             attached: None,
             failing: false,
+            retry_ticks: 0,
+            skip_checks: 0,
         }),
     });
     for tap in &mut taps.taps {
@@ -321,6 +327,8 @@ pub(super) struct ManagedTap {
     pub(super) attached: Option<AttachedTap>,
     /// Creation failed and was logged; log again only once it recovers.
     pub(super) failing: bool,
+    retry_ticks: u8,
+    skip_checks: u8,
 }
 
 impl ManagedTap {
@@ -341,7 +349,7 @@ impl ManagedTap {
                 ANNOTATED_SESSION_EVENT_TAP,
                 DEFAULT_EVENT_TAP,
                 key_mask,
-                event_callback,
+                event_callback::<false>,
             ),
             // A modifying tap disrupts Finder's Option-driven alternate menu items even
             // when it returns flagsChanged events unchanged. Observe modifiers with a
@@ -351,7 +359,7 @@ impl ManagedTap {
                 ANNOTATED_SESSION_EVENT_TAP,
                 LISTEN_ONLY_EVENT_TAP,
                 observation_mask,
-                event_callback,
+                event_callback::<true>,
             ),
             // Listens for key presses at the HID level, where shortcuts that other apps
             // register globally are still visible. Without it those chords are invisible
@@ -443,6 +451,12 @@ impl TapSet {
                     microphone_key.clear();
                 }
                 tap.failing = false;
+                tap.retry_ticks = 0;
+                tap.skip_checks = 0;
+                continue;
+            }
+            if tap.skip_checks > 0 && !remask {
+                tap.skip_checks -= 1;
                 continue;
             }
             let recreate = match &tap.attached {
@@ -466,14 +480,16 @@ impl TapSet {
                     tracing::warn!(
                         tap = kind,
                         reenabled = enabled,
-                        "event tap was disabled without notice; re-enabled it"
+                        "event tap was disabled without notice"
                     );
-                    interrupted |= tap.kind.tracks_shortcuts();
+                    interrupted |= !tap.failing && tap.kind.tracks_shortcuts();
                     !enabled
                 }
                 Some(_) => false,
             };
             if !recreate {
+                tap.failing = false;
+                tap.retry_ticks = 0;
                 continue;
             }
             tap.kind
@@ -483,11 +499,19 @@ impl TapSet {
             // SAFETY: `context` and the run loop outlive this set.
             match unsafe { tap.attach(self.context, self.run_loop, filter_mouse) } {
                 Ok(()) => {
-                    if was_attached || tap.failing {
+                    let attached = tap
+                        .attached
+                        .as_ref()
+                        .expect("successful attach stores a tap");
+                    let enabled = unsafe { CGEventTapIsEnabled(attached.tap) };
+                    if enabled && (was_attached || tap.failing) {
                         tracing::warn!(tap = kind, "recreated event tap");
                     }
-                    tap.failing = false;
-                    interrupted |= was_attached && tap.kind.tracks_shortcuts();
+                    interrupted |= was_attached && !tap.failing && tap.kind.tracks_shortcuts();
+                    if !enabled && !tap.failing {
+                        tracing::warn!(tap = kind, "replacement event tap is disabled");
+                    }
+                    tap.failing = !enabled;
                 }
                 Err(message) => {
                     if !tap.failing {
@@ -497,9 +521,16 @@ impl TapSet {
                             "could not recreate event tap"
                         );
                     }
+                    interrupted |= was_attached && !tap.failing && tap.kind.tracks_shortcuts();
                     tap.failing = true;
-                    interrupted |= was_attached && tap.kind.tracks_shortcuts();
                 }
+            }
+            if tap.failing {
+                // Space attempts 10, 20, 40, then 60 seconds apart.
+                tap.retry_ticks = (tap.retry_ticks.max(1) * 2).min(12);
+                tap.skip_checks = tap.retry_ticks - 1;
+            } else {
+                tap.retry_ticks = 0;
             }
         }
         if interrupted {
@@ -586,23 +617,23 @@ impl Drop for AppNapOptOut {
     }
 }
 
-/// Re-enables every tap after macOS disables one and records why.
-pub(super) fn reenable_disabled_taps(
-    context: &EventTapContext,
-    event_type: u32,
-    tap: &'static str,
-) {
+/// Tries to re-enable the tap that received the notification and records the result.
+pub(super) fn reenable_disabled_tap(context: &EventTapContext, event_type: u32, kind: TapKind) {
     let reason = if event_type == EVENT_TAP_DISABLED_BY_TIMEOUT {
         "timeout"
     } else {
         "user input"
     };
-    for kind in TapKind::ALL {
-        let tap = kind.slot(context).load(Ordering::Acquire);
-        if !tap.is_null() {
-            // SAFETY: `tap` is a CFMachPort returned by `CGEventTapCreate`.
-            unsafe { CGEventTapEnable(tap, true) };
-        }
+    let port = kind.slot(context).load(Ordering::Acquire);
+    if !port.is_null() {
+        // SAFETY: the slot owns a live port on this callback's run loop.
+        unsafe { CGEventTapEnable(port, true) };
+        let reenabled = unsafe { CGEventTapIsEnabled(port) };
+        tracing::warn!(
+            tap = kind.as_str(),
+            reason,
+            reenabled,
+            "macOS disabled the event tap"
+        );
     }
-    tracing::warn!(tap, reason, "macOS disabled the event tap; re-enabled it");
 }

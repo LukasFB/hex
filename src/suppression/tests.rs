@@ -69,7 +69,7 @@ fn callback_input_with(
                 }
                 _ => panic!("expected a keyboard event"),
             };
-            let returned = event_callback(
+            let returned = event_callback::<false>(
                 ptr::null_mut(),
                 event_type,
                 event,
@@ -3676,7 +3676,8 @@ fn marked_chord_breaker_never_reaches_the_shortcut_machines_or_the_app() {
                         crate::keyboard::SYNTHETIC_EVENT_MARKER,
                     );
                 }
-                let returned = event_callback(ptr::null_mut(), event_type, event, user_info);
+                let returned =
+                    event_callback::<false>(ptr::null_mut(), event_type, event, user_info);
                 if marked && code == breaker {
                     assert!(returned.is_null());
                 } else {

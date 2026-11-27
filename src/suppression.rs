@@ -145,6 +145,7 @@ unsafe extern "C" {
     fn CFRunLoopAddTimer(run_loop: *mut c_void, timer: *mut c_void, mode: *const c_void);
     fn CFRunLoopTimerInvalidate(timer: *mut c_void);
     fn CFAbsoluteTimeGetCurrent() -> f64;
+    fn CFMachPortInvalidate(port: *mut c_void);
     fn CFMachPortIsValid(port: *mut c_void) -> u8;
     fn CFRelease(value: *const c_void);
     static kCFRunLoopCommonModes: *const c_void;
@@ -574,7 +575,7 @@ unsafe extern "C" fn physical_event_callback(
         EVENT_TAP_DISABLED_BY_TIMEOUT | EVENT_TAP_DISABLED_BY_USER_INPUT
     ) {
         // Missing evidence only lets a chord count as a hold, so just resume.
-        reenable_disabled_taps(context, event_type, TapKind::Physical.as_str());
+        reenable_disabled_tap(context, event_type, TapKind::Physical);
         return event;
     }
     if event.is_null()
@@ -661,7 +662,7 @@ fn signed_ms(to: CaptureInstant, from: CaptureInstant) -> f64 {
     (i128::from(to.as_nanos()) - i128::from(from.as_nanos())) as f64 / 1e6
 }
 
-unsafe extern "C" fn event_callback(
+unsafe extern "C" fn event_callback<const OBSERVATION: bool>(
     _proxy: *mut c_void,
     event_type: u32,
     event: EventRef,
@@ -676,8 +677,12 @@ unsafe extern "C" fn event_callback(
         event_type,
         EVENT_TAP_DISABLED_BY_TIMEOUT | EVENT_TAP_DISABLED_BY_USER_INPUT
     ) {
-        // The key and modifier taps share this callback.
-        reenable_disabled_taps(context, event_type, "session");
+        let kind = if OBSERVATION {
+            TapKind::Observation
+        } else {
+            TapKind::Key
+        };
+        reenable_disabled_tap(context, event_type, kind);
         // A middle-button release may have gone missing with the tap.
         crate::middle_mouse_dictation::reset();
         send_input(context, InputEvent::TapDisabled, CaptureInstant::ZERO);
